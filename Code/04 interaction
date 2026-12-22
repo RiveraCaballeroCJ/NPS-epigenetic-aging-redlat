@@ -1,0 +1,233 @@
+# ============================================================================
+# NPS x Diagnosis interaction on EAA  (CDR-SB spec)
+#   Binary higher NPS burden (NPI-Q >= 3). One model per clock, all groups.
+#   Diagnosis coded with CN as REFERENCE -> three pairwise interaction contrasts:
+#       FTD vs CN , AD vs CN (from the model)  and  FTD vs AD (linear contrast).
+#   Adjusted for age, sex (male=1), smoking, education, NPS-medication count and
+#   dementia severity (CDR Sum of Boxes, continuous). Country NOT included.
+#   Classical OLS is PRIMARY. For contrasts whose clock shows heteroscedasticity
+#   (Breusch-Pagan P<0.05) robust inference uses a restricted WILD BOOTSTRAP
+#   (Rademacher weights, HC3 t-statistics, 10,000 resamples) instead of HC3
+#   asymptotic SEs. The null L'beta=0 is imposed by restricted least squares, so
+#   the same routine serves the single-coefficient contrasts (FTD vs CN, AD vs CN)
+#   and the linear contrast (FTD vs AD). Wild-bootstrap p-values for the three
+#   contrasts are written to raw_values so heteroscedastic clocks can be read.
+#   Output: near-publication Excel (Times New Roman 10): 3 sheets
+#     Interaction_NPSxDx | diagnostics (Breusch-Pagan + GVIF) | raw_values
+# ============================================================================
+import os
+import pandas as pd, numpy as np
+import statsmodels.formula.api as smf
+from statsmodels.stats.multitest import multipletests
+from statsmodels.stats.diagnostic import het_breuschpagan
+from patsy import dmatrix
+import warnings; warnings.filterwarnings('ignore')
+
+DATA_PATH='nps_epi_redlat.csv'  # run 01_compute_EAA.py first
+OUT_XLSX ='results/EAA_NPS_by_Dx_interaction_CDRsb.xlsx'
+COL_DX='clinical_diagnosis'; COL_NPI='npi_total'; COL_CTRY='demo_resid'
+COV=['demo_age','sex_male','demo_smoke','cog_ed','meds_nps','cdr_boxscore']
+DXC="clinical_diagnosis"
+B_BOOT=10000; SEED=2024
+
+clock_families={
+ 'First/Second Generation':[('Horvath_EAA','Horvath'),('Hannum_EAA','Hannum'),('cAge_EAA','cAge'),
+   ('PhenoAge_EAA','PhenoAge'),('PCGrimAge_EAA','PCGrimAge')],
+ 'Next Generation':[('IntrinClock_EAA','IntrinClock'),('Retroclock_EAA','Retroclock'),
+   ('Retroclockv2_EAA','Retroclock v2'),('OMICmAge_EAA','OMICmAge'),('DNAmFitAge_EAA','DNAmFitAge'),
+   ('AdaptAge_EAA','AdaptAge'),('DamAge_EAA','DamAge'),('IntrinsicCapacity','IntrinsicCapacity'),
+   ('DunedinPACE','DunedinPACE')],
+ 'Organs/Systems':[('Blood_EAA','Blood'),('Brain_EAA','Brain'),('Heart_EAA','Heart'),('Lung_EAA','Lung'),
+   ('Liver_EAA','Liver'),('Kidney_EAA','Kidney'),('Immune_EAA','Immune'),('Inflammation_EAA','Inflammation'),
+   ('Hormone_EAA','Hormone'),('Metabolic_EAA','Metabolic'),('MusculoSkeletal_EAA','MusculoSkeletal'),
+   ('SystemsAge_EAA','SystemsAge')]}
+
+df=pd.read_csv(DATA_PATH)
+df=df[df[COL_DX].isin(['AD','FTD','CN'])].copy()
+df[COL_DX]=pd.Categorical(df[COL_DX], categories=['CN','AD','FTD'])
+df['sex_male']=(df['demo_sex']==2).astype(float)
+df[COL_NPI]=pd.to_numeric(df[COL_NPI],errors='coerce')
+df['NPS']=(df[COL_NPI]>=3).astype(float)
+rng=np.random.default_rng(SEED)
+
+def zscore(s):
+    s=pd.to_numeric(s,errors='coerce'); sd=s.std(ddof=1); return (s-s.mean())/sd if sd and sd>0 else s*np.nan
+
+def get_contrasts(model):
+    pr=list(model.params.index)
+    def term(tag): return next((p for p in pr if p.startswith('NPS:') and f'[T.{tag}]' in p),None)
+    tF,tA=term('FTD'),term('AD')
+    o=dict(b_fc=model.params.get(tF,np.nan),p_fc=model.pvalues.get(tF,np.nan),
+           b_ac=model.params.get(tA,np.nan),p_ac=model.pvalues.get(tA,np.nan),
+           b_fa=np.nan,p_fa=np.nan)
+    if tF and tA:
+        L=np.zeros(len(pr)); L[pr.index(tF)]=1.0; L[pr.index(tA)]=-1.0
+        tt=model.t_test(L); o['b_fa']=float(np.ravel(tt.effect)[0]); o['p_fa']=float(np.ravel(tt.pvalue)[0])
+    return o
+
+# restricted wild bootstrap for a linear contrast L'beta = 0 (HC3 t-statistic)
+def wild_boot_contrast(m, L, B, rng):
+    X=np.asarray(m.model.exog); y=np.asarray(m.model.endog); n,k=X.shape
+    XtXinv=np.linalg.inv(X.T@X); A=XtXinv@X.T; beta=np.asarray(m.params)
+    aL=A.T@L                                   # contrast weights over observations
+    h=np.clip(np.einsum('ij,jk,ik->i',X,XtXinv,X),None,1-1e-8); gL=aL**2/(1-h)**2
+    Lb=float(L@beta); e=y-X@beta
+    t_obs=abs(Lb/np.sqrt(gL@(e**2)))           # observed HC3 t of the contrast
+    XtXinvL=XtXinv@L; beta_r=beta - XtXinvL*(Lb/float(L@XtXinvL))   # impose H0
+    u=y-X@beta_r
+    W=rng.choice([-1.0,1.0],size=(n,B)); V=u[:,None]*W
+    E=V - X@(A@V); cstar=aL@V; var=gL@(E**2)
+    return float(np.mean(np.abs(cstar)/np.sqrt(var)>=t_obs))
+
+rows=[]
+for fam,clocks in clock_families.items():
+    for col,label in clocks:
+        if col not in df.columns: continue
+        d=df[[col,'NPS',COL_DX]+COV].dropna().copy()
+        if len(d)<40: continue
+        d['Y']=zscore(d[col])
+        rhs=f'NPS * {DXC} + '+' + '.join(COV)
+        m=smf.ols(f'Y ~ {rhs}',data=d).fit()
+        cc=get_contrasts(m)
+        pr=list(m.params.index)
+        def term(tag): return next((p for p in pr if p.startswith('NPS:') and f'[T.{tag}]' in p),None)
+        tF,tA=term('FTD'),term('AD')
+        def Lvec(dd):
+            L=np.zeros(len(pr))
+            for kk,vv in dd.items(): L[pr.index(kk)]=vv
+            return L
+        cc['pwb_fc']=wild_boot_contrast(m,Lvec({tF:1.0}),B_BOOT,rng) if tF else np.nan
+        cc['pwb_ac']=wild_boot_contrast(m,Lvec({tA:1.0}),B_BOOT,rng) if tA else np.nan
+        cc['pwb_fa']=wild_boot_contrast(m,Lvec({tF:1.0,tA:-1.0}),B_BOOT,rng) if (tF and tA) else np.nan
+        slopes={}
+        for g in ['FTD','AD','CN']:
+            dg=d[d[COL_DX]==g].copy()
+            if len(dg)<20 or dg['NPS'].nunique()<2: slopes[g]=np.nan; continue
+            cov_g=[c for c in COV if dg[c].nunique()>1]
+            mg=smf.ols('Y ~ NPS + '+' + '.join(cov_g),data=dg).fit(); slopes[g]=mg.params.get('NPS',np.nan)
+        bp=het_breuschpagan(m.resid,m.model.exog)[1]
+        lin={}
+        for v in ['demo_age','cog_ed','cdr_boxscore']:
+            try:
+                ml=smf.ols(f'Y ~ {rhs} + I({v}**2)',data=d).fit(); lin[v]=ml.pvalues.get(f'I({v} ** 2)',np.nan)
+            except Exception: lin[v]=np.nan
+        nlv=[v for v in ['demo_age','cog_ed','cdr_boxscore'] if pd.notna(lin[v]) and lin[v]<0.05]
+        if nlv:
+            rhs_q=f'{rhs} + '+' + '.join(f'I({v}**2)' for v in nlv)
+            cq=get_contrasts(smf.ols(f'Y ~ {rhs_q}',data=d).fit())
+        else: cq=cc
+        rows.append({'Family':fam,'Clock':label,'N':len(d),
+            'slope_FTD':slopes['FTD'],'slope_AD':slopes['AD'],'slope_CN':slopes['CN'],
+            'FTDvsCN_b':cc['b_fc'],'FTDvsCN_p':cc['p_fc'],'FTDvsCN_pwb':cc['pwb_fc'],
+            'ADvsCN_b':cc['b_ac'],'ADvsCN_p':cc['p_ac'],'ADvsCN_pwb':cc['pwb_ac'],
+            'FTDvsAD_b':cc['b_fa'],'FTDvsAD_p':cc['p_fa'],'FTDvsAD_pwb':cc['pwb_fa'],'BreuschPagan_p':bp,
+            'lin_age_p':lin['demo_age'],'lin_educ_p':lin['cog_ed'],'lin_cdr_p':lin['cdr_boxscore'],
+            'nonlinear':bool(nlv),'nl_vars':(','.join(nlv) if nlv else ''),
+            'FTDvsCN_bq':cq['b_fc'],'FTDvsCN_pq':cq['p_fc'],
+            'ADvsCN_bq':cq['b_ac'],'ADvsCN_pq':cq['p_ac'],
+            'FTDvsAD_bq':cq['b_fa'],'FTDvsAD_pq':cq['p_fa']})
+res=pd.DataFrame(rows)
+def fdr_cols(pcol, base):
+    res[base+'_qfam']=np.nan
+    for fam in res['Family'].unique():
+        idx=res.index[res['Family']==fam]; pv=res.loc[idx,pcol].values; ok=~pd.isna(pv); q=np.full(len(pv),np.nan)
+        if ok.sum(): q[ok]=multipletests(pv[ok],method='fdr_bh')[1]
+        res.loc[idx,base+'_qfam']=q
+    pv=res[pcol].values; ok=~pd.isna(pv); q=np.full(len(pv),np.nan)
+    if ok.sum(): q[ok]=multipletests(pv[ok],method='fdr_bh')[1]
+    res[base+'_qall']=q
+for pcol,base in [('FTDvsCN_p','FTDvsCN'),('ADvsCN_p','ADvsCN'),('FTDvsAD_p','FTDvsAD'),
+                  ('FTDvsCN_pwb','FTDvsCN_wb'),('ADvsCN_pwb','ADvsCN_wb'),('FTDvsAD_pwb','FTDvsAD_wb'),
+                  ('FTDvsCN_pq','FTDvsCN_q'),('ADvsCN_pq','ADvsCN_q'),('FTDvsAD_pq','FTDvsAD_q')]:
+    fdr_cols(pcol,base)
+
+def ps(p):
+    if pd.isna(p): return 'NA'
+    s='***' if p<.001 else '**' if p<.01 else '*' if p<.05 else ''; return f'{p:.3f}{s}'
+def f3(x): return f'{x:.3f}' if pd.notna(x) else 'NA'
+
+dv=df[['NPS',COL_DX]+COV].dropna().copy()
+dv['dx_FTD']=(dv[COL_DX]=='FTD').astype(float); dv['dx_AD']=(dv[COL_DX]=='AD').astype(float)
+X=dmatrix('NPS + dx_FTD + dx_AD + '+' + '.join(COV), dv, return_type='dataframe')
+vcols=[c for c in X.columns if c!='Intercept']; groups={c:[c] for c in vcols}
+R=np.corrcoef(X[vcols].values,rowvar=False); idx={c:i for i,c in enumerate(vcols)}; detR=np.linalg.det(R)
+gvif_rows=[]
+for name in vcols:
+    gi=[idx[name]]; oi=[i for i in range(len(vcols)) if i not in gi]
+    detgg=np.linalg.det(R[np.ix_(gi,gi)]); detoo=np.linalg.det(R[np.ix_(oi,oi)]) if oi else 1.0
+    g=detgg*detoo/detR if detR!=0 else np.nan
+    gvif_rows.append((name,g,1,(g**0.5 if (pd.notna(g) and g>0) else np.nan)))
+
+import openpyxl
+from openpyxl.styles import Font, Alignment, Border, Side
+from openpyxl.utils.dataframe import dataframe_to_rows
+from openpyxl.utils import get_column_letter
+wb=openpyxl.Workbook(); ws=wb.active; ws.title='Interaction_NPSxDx'
+FN=Font(name='Times New Roman',size=10); FB=Font(name='Times New Roman',size=10,bold=True)
+FI=Font(name='Times New Roman',size=9,italic=True)
+thin=Side(style='thin',color='000000'); border=Border(bottom=thin,top=thin,left=thin,right=thin)
+ctr=Alignment(horizontal='center',vertical='center',wrap_text=True); lft=Alignment(horizontal='left',vertical='center')
+FAM={'First/Second Generation':'First/second-generation clocks','Next Generation':'Next-generation clocks',
+     'Organs/Systems':'Organ- and system-specific clocks'}; NATIVE={'IntrinsicCapacity','DunedinPACE'}
+ws.append(['Epigenetic Age Acceleration','N','NPS slope','','','FTLD vs AD','','FTLD vs CN','','AD vs CN',''])
+ws.append(['','','FTLD','AD','CN','βint','P-FDR 26','βint','P-FDR 26','βint','P-FDR 26'])
+for rng_ in ['A1:A2','B1:B2','C1:E1','F1:G1','H1:I1','J1:K1']: ws.merge_cells(rng_)
+for fam,clocks in clock_families.items():
+    ws.append([FAM[fam]]+['']*10)
+    for col,label in clocks:
+        rr=res[res['Clock']==label]
+        if rr.empty: continue
+        x=rr.iloc[0]; disp=('* '+label) if label in NATIVE else label
+        ws.append([disp,int(x['N']),f3(x['slope_FTD']),f3(x['slope_AD']),f3(x['slope_CN']),
+                   f3(x['FTDvsAD_b']),ps(x['FTDvsAD_qall']),
+                   f3(x['FTDvsCN_b']),ps(x['FTDvsCN_qall']),
+                   f3(x['ADvsCN_b']),ps(x['ADvsCN_qall'])])
+maxr=ws.max_row; maxc=11
+for rr in ws.iter_rows(min_row=1,max_row=maxr,max_col=maxc):
+    for c in rr: c.font=FN; c.border=border; c.alignment=lft if c.column==1 else ctr
+for cc_ in range(1,maxc+1): ws.cell(1,cc_).font=FB; ws.cell(2,cc_).font=FB
+for rr in range(3,maxr+1):
+    if ws.cell(rr,1).value in FAM.values():
+        for cc_ in range(1,maxc+1): ws.cell(rr,cc_).font=FB
+for i,wd in enumerate([30,6,8,8,8,8,16,8,16,8,16],1): ws.column_dimensions[get_column_letter(i)].width=wd
+note=("Standardized within-group NPS slopes (FTD, AD, CN) and interaction coefficients (betaint) for the pairwise "
+      "contrasts FTD vs AD, FTD vs CN and AD vs CN. Diagnosis coded with CN as reference. Models adjusted for age, sex, "
+      "smoking, education, NPS-medication count and dementia severity (CDR Sum of Boxes). "
+      "Benjamini-Hochberg FDR across all 26 clocks. *P<0.05, **P<0.01, ***P<0.001. "
+      "* native scale (IntrinsicCapacity, DunedinPACE). FTLD, frontotemporal lobar degeneration; AD, Alzheimer disease; "
+      "CN, cognitively unimpaired controls.")
+ws.append([]); fr=ws.max_row+1; ws.cell(fr,1,note).font=FI
+ws.merge_cells(start_row=fr,start_column=1,end_row=fr,end_column=maxc)
+ws.cell(fr,1).alignment=Alignment(horizontal='left',vertical='top',wrap_text=True)
+
+ws3=wb.create_sheet('diagnostics')
+ws3.append(['Breusch-Pagan test per clock (classical SE primary; wild bootstrap reported in the text where P<0.05)'])
+ws3.append(['Family','Clock','BreuschPagan_p','flag'])
+for _,x in res.iterrows():
+    bp=x['BreuschPagan_p']; ws3.append([x['Family'],x['Clock'],round(bp,3) if pd.notna(bp) else 'NA','HETERO' if (pd.notna(bp) and bp<0.05) else 'ok'])
+ws3.append([]); ws3.append(['Generalized variance inflation factors (main-effects design)'])
+ws3.append(['Predictor','GVIF','df','GVIF^(1/2df)'])
+for name,g,dfg,adj in gvif_rows: ws3.append([name,round(g,3) if pd.notna(g) else 'NA',dfg,round(adj,3) if pd.notna(adj) else 'NA'])
+ws3.append([]); ws3.append(['Linearity of continuous covariates (p of quadratic term per clock; <0.05 = nonlinear)'])
+ws3.append(['Family','Clock','age_p','educ_p','CDR_p','flag'])
+for _,x in res.iterrows():
+    pls=[x['lin_age_p'],x['lin_educ_p'],x['lin_cdr_p']]
+    flag='NONLINEAR' if any(pd.notna(p) and p<0.05 for p in pls) else 'ok'
+    ws3.append([x['Family'],x['Clock']]+[round(p,3) if pd.notna(p) else 'NA' for p in pls]+[flag])
+for rr in ws3.iter_rows():
+    for c in rr: c.font=FN
+ws3.column_dimensions['A'].width=28; ws3.column_dimensions['B'].width=12
+
+ws2=wb.create_sheet('raw_values')
+for rr in dataframe_to_rows(res,index=False,header=True): ws2.append(rr)
+os.makedirs('results', exist_ok=True)
+wb.save(OUT_XLSX)
+print('BP heteroscedastic:', list(res.loc[pd.to_numeric(res['BreuschPagan_p'],errors='coerce')<0.05,'Clock']))
+core=['Brain','Blood','AdaptAge','DamAge','IntrinsicCapacity','Metabolic','Liver','Retroclock','Horvath','DNAmFitAge']
+print('\nFTD vs AD (core): clock | betaint | P-FDR 26 (classical) | wild-boot P-FDR 26')
+for _,x in res[res['Clock'].isin(core)].iterrows():
+    print(f"  {x['Clock']:<17} {x['FTDvsAD_b']:+.3f}  {ps(x['FTDvsAD_qall'])}  wildboot {ps(x['FTDvsAD_wb_qall'])}")
+print('\nHeteroscedastic clocks - wild-boot P-FDR 26 for the three contrasts:')
+for _,x in res[pd.to_numeric(res['BreuschPagan_p'],errors='coerce')<0.05].iterrows():
+    print(f"  {x['Clock']:<16} FTDvsCN {ps(x['FTDvsCN_wb_qall'])} | ADvsCN {ps(x['ADvsCN_wb_qall'])} | FTDvsAD {ps(x['FTDvsAD_wb_qall'])}")
+print('\nSaved',OUT_XLSX)
