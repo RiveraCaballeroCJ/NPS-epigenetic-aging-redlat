@@ -1,0 +1,150 @@
+# ============================================================================
+# FIGURE 3 - NPS x Diagnosis interaction (FTLD specificity), forest of the
+# three pairwise contrasts per clock. CDR-SB spec, CN reference.
+#   a) FTLD vs AD   b) FTLD vs CN   c) AD vs CN
+#   Clock label  -> per-clock colour (same as the chord / Figure 2 families)
+#   Marker + CI  -> significance (red P-FDR<0.05, pink P<0.05, grey ns), per contrast
+# Self-contained: computes everything from nps_epi_redlat.csv (de-identified base, post step 01).
+# ============================================================================
+import numpy as np, pandas as pd
+import matplotlib as mpl, matplotlib.pyplot as plt
+import matplotlib.colors as mcolors
+import matplotlib.patches as mpatches
+import statsmodels.formula.api as smf
+from statsmodels.stats.multitest import multipletests
+import warnings; warnings.filterwarnings('ignore')
+
+mpl.rcParams['pdf.fonttype']=42; mpl.rcParams['ps.fonttype']=42; mpl.rcParams['svg.fonttype']='none'
+mpl.rcParams.update({'font.family':'sans-serif','font.sans-serif':['Arial','Helvetica','DejaVu Sans'],
+    'font.size':6.5,'axes.labelsize':7,'xtick.labelsize':6,'ytick.labelsize':6,
+    'axes.linewidth':0.5,'xtick.major.width':0.5,'ytick.major.width':0.5})
+
+# De-identified individual-level base (same folder as this script when run,
+# or set an absolute path). Controlled access: available on request (see Data/README).
+CSV='nps_epi_redlat.csv'
+OUT='Figure3_interaction_DxNPS'
+
+# ---- spec (CDR-SB version). Para la version model-B cambia esta linea por
+#      covariables sin cdr_boxscore y agrega country si la usas ----
+COVARS = ['demo_age','C(demo_sex)','demo_smoke','cog_ed','meds_nps','cdr_boxscore']
+
+C_FDR='#D62728'; C_NOM='#E8887C'; C_NS='#C2C2C2'
+def sig_color(q,p):
+    if not pd.isna(q) and q<0.05: return C_FDR
+    if not pd.isna(p) and p<0.05: return C_NOM
+    return C_NS
+
+clocks=[('Horvath_EAA','Horvath'),('Hannum_EAA','Hannum'),('cAge_EAA','cAge'),
+ ('PhenoAge_EAA','PhenoAge'),('PCGrimAge_EAA','PCGrimAge'),('IntrinClock_EAA','IntrinClock'),
+ ('Retroclock_EAA','Retroclock'),('Retroclockv2_EAA','Retroclock v2'),('OMICmAge_EAA','OMICmAge'),
+ ('DNAmFitAge_EAA','DNAmFitAge'),('AdaptAge_EAA','AdaptAge'),('DamAge_EAA','DamAge'),
+ ('IntrinsicCapacity','IntrinsicCapacity'),('DunedinPACE','DunedinPACE'),
+ ('Blood_EAA','Blood'),('Brain_EAA','Brain'),('Heart_EAA','Heart'),('Lung_EAA','Lung'),
+ ('Liver_EAA','Liver'),('Kidney_EAA','Kidney'),('Immune_EAA','Immune'),
+ ('Inflammation_EAA','Inflammation'),('Hormone_EAA','Hormone'),('Metabolic_EAA','Metabolic'),
+ ('MusculoSkeletal_EAA','MusculoSkeletal'),('SystemsAge_EAA','SystemsAge')]
+order_labs=[l for _,l in clocks]
+NATIVE={'IntrinsicCapacity','DunedinPACE'}
+def disp(l): return '* '+l if l in NATIVE else l
+
+# ---- per-clock colours: family gradients matching Figure 2 ----
+FAM_MEMBER={
+ 'First/Second':['Horvath','Hannum','cAge','PhenoAge','PCGrimAge'],
+ 'Next':['IntrinClock','Retroclock','Retroclock v2','OMICmAge','DNAmFitAge',
+         'AdaptAge','DamAge','IntrinsicCapacity','DunedinPACE'],
+ 'Organs':['Blood','Brain','Heart','Lung','Liver','Kidney','Immune',
+           'Inflammation','Hormone','Metabolic','MusculoSkeletal','SystemsAge']}
+FAM_ENDS={'First/Second':('#9ECAE1','#08519C'),   # azul claro -> azul oscuro
+          'Next':('#E8A5D4','#6A3D9A'),           # rosa -> morado
+          'Organs':('#A1D99B','#006D2C')}         # verde claro -> verde oscuro
+def grad(c0,c1,n):
+    a=np.array(mcolors.to_rgb(c0)); b=np.array(mcolors.to_rgb(c1))
+    return [tuple(a+(b-a)*t) for t in (np.linspace(0,1,n) if n>1 else [0.5])]
+CLOCK_COL={}
+for fam,mem in FAM_MEMBER.items():
+    for lab,col in zip(mem, grad(*FAM_ENDS[fam], len(mem))): CLOCK_COL[lab]=col
+
+# ---------------------------- fit interaction ----------------------------
+def run_interaction():
+    df=pd.read_csv(CSV, low_memory=False)
+    df=df[df['clinical_diagnosis'].isin(['AD','FTD','CN'])].copy()
+    df['G']=df['npi_total'].apply(lambda x:(1.0 if x>=3 else 0.0) if pd.notna(x) else np.nan)
+    df['dx']=pd.Categorical(df['clinical_diagnosis'], categories=['CN','AD','FTD'])
+    res={'FTDvsAD':[], 'FTDvsCN':[], 'ADvsCN':[]}
+    for col,lab in clocks:
+        need=['G','dx','demo_age','demo_sex','demo_smoke','cog_ed','meds_nps','cdr_boxscore',col]
+        d=df[need].dropna()
+        if d['G'].nunique()<2 or len(d)<30:
+            for k in res: res[k].append((lab,np.nan,np.nan,np.nan,np.nan)); continue
+        d['z']=(d[col]-d[col].mean())/d[col].std(ddof=1)
+        f='z ~ G * C(dx, Treatment("CN")) + ' + ' + '.join(COVARS)
+        m=smf.ols(f, data=d).fit()
+        sdG=d['G'].std(ddof=1)
+        names=list(m.params.index)
+        iAD =[n for n in names if n.startswith('G:') and n.endswith('[T.AD]')][0]
+        iFTD=[n for n in names if n.startswith('G:') and n.endswith('[T.FTD]')][0]
+        def contrast(expr):
+            t=m.t_test(expr); e=float(t.effect[0])*sdG
+            ci=t.conf_int()[0]*sdG; return e, float(ci[0]), float(ci[1]), float(t.pvalue)
+        res['ADvsCN'].append((lab,*contrast(f'{iAD}=0')))
+        res['FTDvsCN'].append((lab,*contrast(f'{iFTD}=0')))
+        res['FTDvsAD'].append((lab,*contrast(f'{iFTD}-{iAD}=0')))
+    out={}
+    for k,v in res.items():
+        t=pd.DataFrame(v,columns=['lab','B','lo','hi','p']).set_index('lab').reindex(order_labs).reset_index()
+        t['q']=np.nan; ok=t['p'].notna()
+        t.loc[ok,'q']=multipletests(t.loc[ok,'p'],method='fdr_bh')[1]
+        out[k]=t
+    return out
+
+# ---------------------------- forest panel ----------------------------
+TX_X=-0.085; SW_X=-0.075; SW_W=0.030   # etiqueta (der.) + cuadrito a la derecha del nombre
+def forest(ax, d, letter, subtitle, show_y):
+    d=d.iloc[::-1].reset_index(drop=True)      # primer clock arriba
+    for i,r in d.iterrows():
+        if pd.isna(r['B']): continue
+        c=sig_color(r.get('q',np.nan), r.get('p',np.nan))
+        ax.plot([r['lo'],r['hi']],[i,i],color=c,lw=1.2,solid_capstyle='round',zorder=2)
+        ax.plot([r['B']],[i],'o',ms=3.2,mfc=c,mec=c,zorder=3)
+    ax.axvline(0,color='#555555',lw=0.5,ls='--',zorder=1)
+    ax.set_ylim(-0.7,len(d)-0.3); ax.set_yticks([])
+    if show_y:
+        tr=ax.get_yaxis_transform()            # x en fraccion de ejes, y en datos
+        for i,lab in enumerate(d['lab']):
+            ax.text(TX_X,i,disp(lab),transform=tr,ha='right',va='center',
+                    fontsize=6,color='black',clip_on=False)
+            ax.add_patch(mpatches.Rectangle((SW_X,i-0.34),SW_W,0.68,transform=tr,
+                 facecolor=CLOCK_COL.get(lab,'#000000'),edgecolor='black',lw=0.4,clip_on=False,zorder=5))
+    for s in ['top','right','left']: ax.spines[s].set_visible(False)
+    ax.text(0.0,1.015,letter,transform=ax.transAxes,fontsize=8,fontweight='bold',ha='left',va='bottom')
+    ax.text(0.12,1.015,subtitle,transform=ax.transAxes,fontsize=6.5,ha='left',va='bottom')
+
+def main():
+    R=run_interaction()
+    # eje x comun
+    allv=np.concatenate([R[k][['lo','hi']].values.ravel() for k in R])
+    allv=allv[~np.isnan(allv)]; mx=np.nanmax(np.abs(allv))*1.08
+    fig=plt.figure(figsize=(180/25.4,150/25.4))
+    gs=fig.add_gridspec(1,3,width_ratios=[1.35,1,1],wspace=0.08)
+    axA=fig.add_subplot(gs[0,0]); axB=fig.add_subplot(gs[0,1]); axC=fig.add_subplot(gs[0,2])
+    forest(axA,R['FTDvsAD'],'a','FTLD vs AD',True)
+    forest(axB,R['FTDvsCN'],'b','FTLD vs CN',False)
+    forest(axC,R['ADvsCN'],'c','AD vs CN',False)
+    for ax in (axA,axB,axC): ax.set_xlim(-mx,mx)
+    L,R=0.20,0.985; XC=(L+R)/2             # centro de los tres forest
+    # eje X corto (el detalle va en la nota de la figura), centrado en los forest
+    fig.supxlabel('Interaction β (std)',fontsize=7,x=XC,y=0.075)
+    # leyenda significancia: cuadritos como en la Figura 2, horizontal debajo y centrada
+    leg=[mpatches.Patch(facecolor=C_FDR,edgecolor='black',lw=0.4,label='P-FDR < 0.05'),
+         mpatches.Patch(facecolor=C_NOM,edgecolor='black',lw=0.4,label='P < 0.05'),
+         mpatches.Patch(facecolor=C_NS ,edgecolor='black',lw=0.4,label='P > 0.05')]
+    fig.legend(handles=leg,loc='lower center',ncol=3,frameon=False,fontsize=6.3,
+               handlelength=1.0,handleheight=1.0,columnspacing=1.6,bbox_to_anchor=(XC,0.005))
+    fig.subplots_adjust(left=L,right=R,top=0.95,bottom=0.125)
+    fig.savefig(OUT+'.pdf',bbox_inches='tight')
+    fig.savefig(OUT+'.png',dpi=400,bbox_inches='tight')
+    fig.savefig(OUT+'.svg',bbox_inches='tight')
+    print('saved',OUT,'(.pdf/.png/.svg)')
+
+if __name__=='__main__':
+    main()
