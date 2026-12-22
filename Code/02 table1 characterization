@@ -1,0 +1,161 @@
+"""
+02_table1_characterization.py
+Table 1 - cohort characterization by diagnosis (FTLD / AD / CN).
+  Continuous : median [IQR]; Kruskal-Wallis + epsilon-squared; pairwise Dunn (BH), r=|z|/sqrt(N).
+  Categorical: n (%); chi-square/Fisher + Cramer's V; pairwise Fisher (BH) with phi.
+  Country: omnibus only. Sheet 'assumptions': Shapiro-Wilk + Levene.
+  Output: results/Table1_characterization.xlsx (Times New Roman 10).
+  Input : nps_epi_redlat.csv (run 01_compute_EAA.py first is not required here).
+"""
+import os
+import pandas as pd, numpy as np
+from scipy import stats
+from statsmodels.stats.multitest import multipletests
+import openpyxl
+from openpyxl.styles import Font, Alignment
+import warnings; warnings.filterwarnings('ignore')
+DATA_PATH='nps_epi_redlat.csv'
+OUT_XLSX ='results/Table1_characterization.xlsx'
+GROUPS=['FTD','AD','CN']; PAIRS=[('FTD','AD'),('FTD','CN'),('AD','CN')]
+GL={'FTD':'FTLD','AD':'AD','CN':'CN'}          # display labels (data stays FTD)
+COUNTRIES=['Argentina','Chile','Colombia','Mexico','Peru']
+df=pd.read_csv(DATA_PATH)
+df=df[df['clinical_diagnosis'].isin(GROUPS)].copy()
+for c in ['demo_age','cog_ed','meds_nps','mmse_total','cdr_boxscore','npi_total','demo_smoke','demo_sex']:
+    if c in df.columns: df[c]=pd.to_numeric(df[c],errors='coerce')
+df['nps_high']=(df['npi_total']>=3).astype(float)
+def fmtp(p): return 'NA' if pd.isna(p) else ('<0.001' if p<0.001 else f'{p:.3f}')
+def med_iqr(s):
+    s=pd.to_numeric(s,errors='coerce').dropna()
+    return 'NA' if len(s)==0 else f"{np.median(s):.1f} [{np.percentile(s,25):.1f}, {np.percentile(s,75):.1f}]"
+def gcol(col,g): return pd.to_numeric(df.loc[df['clinical_diagnosis']==g,col],errors='coerce').dropna()
+def kruskal(col):
+    arrs=[gcol(col,g) for g in GROUPS]; arrs=[a for a in arrs if len(a)>0]
+    if len(arrs)<2: return np.nan,np.nan
+    H,p=stats.kruskal(*arrs); N=sum(len(a) for a in arrs)
+    return p, (H/(N-1) if N>1 else np.nan)
+def chisq(col,pos=1):
+    tab=np.array([[int((gcol(col,g)==pos).sum()),int((gcol(col,g)!=pos).sum())] for g in GROUPS])
+    try:
+        chi2,p,_,exp=stats.chi2_contingency(tab)
+        if (exp<5).any(): p=stats.chi2_contingency(tab,correction=True)[1]
+        n=tab.sum(); V=np.sqrt(chi2/(n*(min(tab.shape)-1))) if n>0 else np.nan
+        return p,V
+    except Exception: return np.nan,np.nan
+def bh(praw):
+    adj=[np.nan]*len(praw); ok=[i for i,p in enumerate(praw) if pd.notna(p)]
+    if ok:
+        q=multipletests([praw[i] for i in ok],method='fdr_bh')[1]
+        for k,i in enumerate(ok): adj[i]=q[k]
+    return adj
+def dunn(col):
+    sub=df[['clinical_diagnosis',col]].copy(); sub[col]=pd.to_numeric(sub[col],errors='coerce'); sub=sub.dropna()
+    sub['r']=sub[col].rank(); N=len(sub)
+    vc=sub[col].value_counts(); ties=sum(t**3-t for t in vc if t>1)
+    sig2=(N*(N+1)/12.0)-ties/(12.0*(N-1)) if N>1 else np.nan
+    mr={g:sub.loc[sub['clinical_diagnosis']==g,'r'].mean() for g in GROUPS}
+    ns={g:int((sub['clinical_diagnosis']==g).sum()) for g in GROUPS}
+    praw=[]; es=[]
+    for a,b in PAIRS:
+        if ns.get(a,0)>0 and ns.get(b,0)>0 and pd.notna(sig2) and sig2>0:
+            se=np.sqrt(sig2*(1.0/ns[a]+1.0/ns[b])); z=abs(mr[a]-mr[b])/se if se>0 else np.nan
+            praw.append(2*(1-stats.norm.cdf(z)) if pd.notna(z) else np.nan); es.append(abs(z)/np.sqrt(N) if pd.notna(z) else np.nan)
+        else: praw.append(np.nan); es.append(np.nan)
+    return bh(praw),es
+def fisher(col,pos=1):
+    praw=[]; es=[]
+    for a,b in PAIRS:
+        sa=gcol(col,a); sb=gcol(col,b)
+        A=int((sa==pos).sum()); B=int((sa!=pos).sum()); C=int((sb==pos).sum()); D=int((sb!=pos).sum())
+        try: praw.append(stats.fisher_exact([[A,B],[C,D]])[1])
+        except Exception: praw.append(np.nan)
+        den=np.sqrt((A+B)*(C+D)*(A+C)*(B+D)); es.append(abs(A*D-B*C)/den if den>0 else np.nan)
+    return bh(praw),es
+def ph_str(padj,es,omni_sig):
+    if not omni_sig: return None
+    parts=[]
+    for (a,b),p,e in zip(PAIRS,padj,es):
+        if pd.notna(p): parts.append(f"{GL[a]} vs {GL[b]} {fmtp(p)}"+(f" ({e:.2f})" if pd.notna(e) else ""))
+    return "Post-hoc (BH): "+"; ".join(parts) if parts else None
+CONT=[('demo_age','Age, years'),('cog_ed','Education, years'),('meds_nps','Psychotropic medications, n'),
+      ('mmse_total','MMSE'),('cdr_boxscore','CDR Sum of Boxes'),('npi_total','NPI-Q total')]
+CAT=[('demo_sex','Female, n (%)',1),('demo_smoke','Smoking, n (%)',1),('nps_high','Higher NPS burden (NPI-Q >= 3), n (%)',1)]
+rows=[]
+rows.append((['N']+[str(int((df['clinical_diagnosis']==g).sum())) for g in GROUPS]+['',''], None))
+order=[('c','demo_age'),('k','demo_sex'),('c','cog_ed'),('k','demo_smoke'),('c','meds_nps'),
+       ('c','mmse_total'),('c','cdr_boxscore'),('c','npi_total'),('k','nps_high')]
+cl={c:l for c,l in CONT}; ka={c:(l,p) for c,l,p in CAT}
+for kind,col in order:
+    if col not in df.columns: continue
+    if kind=='c':
+        vals=[med_iqr(gcol(col,g)) for g in GROUPS]; p,eps=kruskal(col); sigv=(pd.notna(p) and p<0.05)
+        padj,es=dunn(col)
+        rows.append(([cl[col]]+vals+[fmtp(p),f"{eps:.3f}" if pd.notna(eps) else 'NA'], ph_str(padj,es,sigv)))
+    else:
+        lab,pos=ka[col]; vals=[]
+        for g in GROUPS:
+            s=gcol(col,g); n=int((s==pos).sum()); vals.append(f"{n} ({100*n/len(s):.0f}%)" if len(s) else 'NA')
+        p,V=chisq(col,pos); sigv=(pd.notna(p) and p<0.05); padj,es=fisher(col,pos)
+        rows.append(([lab]+vals+[fmtp(p),f"{V:.3f}" if pd.notna(V) else 'NA'], ph_str(padj,es,sigv)))
+cc=pd.crosstab(df['country'],df['clinical_diagnosis'])
+try:
+    chi2,cp,_,_=stats.chi2_contingency(cc.values); n=cc.values.sum()
+    cV=np.sqrt(chi2/(n*(min(cc.shape)-1)))
+except Exception: cp,cV=np.nan,np.nan
+for ci,cname in enumerate(COUNTRIES):
+    rr=[cname+', n (%)']
+    for g in GROUPS:
+        s=df.loc[df['clinical_diagnosis']==g,'country']; n=int((s==cname).sum()); rr.append(f"{n} ({100*n/len(s):.0f}%)" if len(s) else 'NA')
+    rr+= ([fmtp(cp),f"{cV:.3f}" if pd.notna(cV) else 'NA'] if ci==0 else ['',''])
+    rows.append((rr, None))
+def shapiro_p(col,g):
+    s=gcol(col,g)
+    if not (3<len(s)<=5000) or s.nunique()<3: return np.nan
+    try: return stats.shapiro(s)[1]
+    except Exception: return np.nan
+def levene_p(col):
+    arrs=[gcol(col,g) for g in GROUPS]; arrs=[a for a in arrs if len(a)>1 and a.nunique()>1]
+    if len(arrs)<2: return np.nan
+    try: return stats.levene(*arrs)[1]
+    except Exception: return np.nan
+assum=[['Variable',f'Shapiro-Wilk P ({GL["FTD"]})','Shapiro-Wilk P (AD)','Shapiro-Wilk P (CN)','Levene P']]
+for col,lab in CONT:
+    if col in df.columns:
+        assum.append([lab.split(',')[0],fmtp(shapiro_p(col,'FTD')),fmtp(shapiro_p(col,'AD')),fmtp(shapiro_p(col,'CN')),fmtp(levene_p(col))])
+TNR=lambda b=False: Font(name='Times New Roman',size=10,bold=b)
+CEN=Alignment(horizontal='center',vertical='center'); LEF=Alignment(horizontal='left',vertical='center')
+ITAL=Font(name='Times New Roman',size=9,italic=True)
+IND=Alignment(horizontal='left',vertical='center',indent=1)
+wb=openpyxl.Workbook(); ws=wb.active; ws.title='Table1'
+hdr=['Characteristic',GL['FTD'],'AD','CN','P','Effect size']
+ws.append(hdr)
+for j in range(1,7): ws.cell(1,j).font=TNR(b=True); ws.cell(1,j).alignment=(LEF if j==1 else CEN)
+for main,ph in rows:
+    ws.append(main); mr=ws.max_row
+    for j in range(1,7): ws.cell(mr,j).font=TNR(); ws.cell(mr,j).alignment=(LEF if j==1 else CEN)
+    if ph:
+        ws.append([ph]); pr=ws.max_row
+        ws.merge_cells(start_row=pr,start_column=1,end_row=pr,end_column=6)
+        ws.cell(pr,1).font=ITAL; ws.cell(pr,1).alignment=IND
+for col,w in {'A':34,'B':19,'C':19,'D':19,'E':9,'F':11}.items(): ws.column_dimensions[col].width=w
+note=("Continuous variables: median [IQR]; omnibus Kruskal-Wallis P and epsilon-squared effect size. "
+      "Categorical variables: n (%); omnibus chi-square (or Fisher) P and Cramer's V. Where the omnibus P < 0.05, "
+      "pairwise post-hoc comparisons are shown below the variable as BH-adjusted P (effect size): Dunn with r "
+      "(|z|/sqrt(N)) for continuous, Fisher exact with phi for categorical. Country was compared omnibus only.")
+nr=ws.max_row+2; ws.cell(nr,1,note).font=ITAL
+ws.merge_cells(start_row=nr,start_column=1,end_row=nr,end_column=6)
+ws.cell(nr,1).alignment=Alignment(horizontal='left',vertical='top',wrap_text=True)
+ws3=wb.create_sheet('assumptions')
+ws3.append(['Assumption checks for continuous variables (Kruskal-Wallis used for all; shown for transparency).'])
+for r in assum: ws3.append(r)
+ws3.append([]); ws3.append(['Note: Shapiro-Wilk is oversensitive at large n and underpowered at small n; it was not used to switch tests.'])
+for i,row in enumerate(ws3.iter_rows(),1):
+    for j,c in enumerate(row,1): c.font=TNR(b=(i==2)); c.alignment=(LEF if j==1 else CEN)
+for col,w in {'A':26,'B':18,'C':18,'D':18,'E':12}.items(): ws3.column_dimensions[col].width=w
+os.makedirs('results', exist_ok=True)
+wb.save(OUT_XLSX)
+print("Saved:",OUT_XLSX,"\n")
+print(" | ".join(hdr))
+for main,ph in rows:
+    print(" | ".join(map(str,main)))
+    if ph: print("    "+ph)
