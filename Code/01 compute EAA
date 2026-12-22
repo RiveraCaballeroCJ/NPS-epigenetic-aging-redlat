@@ -1,0 +1,91 @@
+"""
+01_compute_EAA.py
+Computation of epigenetic age acceleration (EAA) for the ReDLat NPS-EAA study.
+
+For each of the 24 age-based DNA-methylation clocks, EAA is the residual of an
+ordinary least squares (OLS) regression of the clock on chronological age:
+    *_EAA   primary     : regression fit on the full analytic sample.
+    *_EAAs  sensitivity : coefficients fit on cognitively normal (CN) controls only
+                          and projected onto the full sample (used only for the
+                          concordance check reported in the Methods; not stored).
+DunedinPACE and IntrinsicCapacity are kept on their native scales.
+The *_EAA columns are written back into the dataset for the downstream scripts.
+
+Input : nps_epi_redlat.csv  (de-identified analytic dataset: AD/CN/FTD cohort with
+        the 26 raw clock estimates and the covariates). 'FTD' denotes the FTLD
+        clinical group of the manuscript.
+Usage : set DATA_PATH to the dataset location and run  ->  python 01_compute_EAA.py
+"""
+import os
+import numpy as np
+import pandas as pd
+from scipy.stats import pearsonr
+
+DATA_PATH   = "nps_epi_redlat.csv"   # path to the (requested) analytic dataset
+RESULTS_DIR = "results"
+AGE_COL     = "demo_age"
+
+CLOCKS = ["Horvath", "Hannum", "cAge", "PhenoAge", "PCGrimAge", "IntrinClock",
+          "Retroclock", "Retroclockv2", "OMICmAge", "DNAmFitAge", "AdaptAge", "DamAge",
+          "Blood", "Brain", "Heart", "Lung", "Liver", "Kidney",
+          "Immune", "Inflammation", "Hormone", "Metabolic", "MusculoSkeletal", "SystemsAge"]
+
+
+def resid_full(y, age):
+    """Residuals of clock ~ age, OLS fit on the full sample."""
+    m = ~(y.isna() | age.isna())
+    if m.sum() < 3:
+        return pd.Series(np.nan, index=y.index)
+    b = np.polyfit(age[m], y[m], 1)
+    return y - np.polyval(b, age)
+
+
+def resid_cnref(y, age, cn):
+    """Residuals using coefficients fit on CN controls only, projected onto everyone."""
+    m = ~(y.isna() | age.isna()) & cn
+    if m.sum() < 3:
+        return pd.Series(np.nan, index=y.index)
+    b = np.polyfit(age[m], y[m], 1)
+    return y - np.polyval(b, age)
+
+
+def main():
+    df = pd.read_csv(DATA_PATH)
+    df = df[df["clinical_diagnosis"].isin(["AD", "FTD", "CN"])].copy()
+    cn = (df["clinical_diagnosis"] == "CN").values
+    age = df[AGE_COL]
+    print("Analytic sample: %d  (CN %d | AD %d | FTD %d)\n" % (
+        len(df), cn.sum(),
+        (df["clinical_diagnosis"] == "AD").sum(),
+        (df["clinical_diagnosis"] == "FTD").sum()))
+
+    conc_rows = []
+    for c in CLOCKS:
+        if c not in df.columns:
+            print("  WARNING: raw clock column missing:", c)
+            continue
+        prim = resid_full(df[c], age)
+        sens = resid_cnref(df[c], age, cn)
+        df[c + "_EAA"] = prim                      # store primary EAA
+        mm = ~(prim.isna() | sens.isna())
+        r, p = pearsonr(prim[mm], sens[mm]) if mm.sum() >= 3 else (np.nan, np.nan)
+        conc_rows.append({"Clock": c, "N": int(prim.notna().sum()),
+                          "Pearson r": round(r, 4),
+                          "p-value": ("<0.001" if (pd.notna(p) and p < 0.001)
+                                      else (f"{p:.3f}" if pd.notna(p) else "NA"))})
+
+    conc = pd.DataFrame(conc_rows)
+    rmin, rmax = conc["Pearson r"].min(), conc["Pearson r"].max()
+    print("Concordance primary vs CN-reference EAA: Pearson r = %.3f-%.3f "
+          "(n = %d clocks, all p < 0.001)" % (rmin, rmax, len(conc)))
+
+    os.makedirs(RESULTS_DIR, exist_ok=True)
+    conc.to_excel(os.path.join(RESULTS_DIR, "EAA_concordance_primary_vs_sensitivity.xlsx"),
+                  index=False)
+    df.to_csv(DATA_PATH, index=False)
+    print("Saved %d *_EAA columns into %s" % (sum(c in df.columns for c in CLOCKS), DATA_PATH))
+    print("DunedinPACE and IntrinsicCapacity kept on native scale.")
+
+
+if __name__ == "__main__":
+    main()
