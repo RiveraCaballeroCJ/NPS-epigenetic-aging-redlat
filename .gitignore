@@ -226,6 +226,12 @@ data/
 *.xls
 *.sav
 *.dta
+
+# ---- Public de-identified dataset for this manuscript (safe to share) ----
+!Data/
+!Data/README.md
+!Data/Epi_cr3x.csv
+
 # Salidas con datos individuales
 results/
 *.RData
