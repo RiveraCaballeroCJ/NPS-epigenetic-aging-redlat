@@ -20,9 +20,10 @@ by diagnostic group (FTLD, AD, CN), with omnibus and pairwise (BH) tests and eff
 - `EAA_primary_stratified.xlsx` — primary diagnosis-stratified and pooled-dementia regressions of EAA 
 on higher NPS burden (Table 2, Supplementary Tables S1 and S2): standardized β, 95% CI, Cohen's d, partial R², 
 classical and wild-bootstrap P with BH-FDR, quadratic-age sensitivity, and regression diagnostics (Breusch–Pagan, linearity, 
-Cook's distance, GVIF).
+Cook's distance, GVIF).Source data for Figure 2.
 - `EAA_NPS_by_Dx_interaction_CDRsb.xlsx` — NPS-by-diagnosis interaction on EAA (Table 3): within-group NPS slopes and 
-pairwise interaction contrasts (FTLD vs AD, FTLD vs CN, AD vs CN) with BH-FDR, plus diagnostics (Breusch–Pagan, GVIF, linearity).
+pairwise interaction contrasts (FTLD vs AD, FTLD vs CN, AD vs CN) with BH-FDR, 
+plus diagnostics (Breusch–Pagan, GVIF, linearity). Source data for Figure 3.
 
 ## Data dictionary — `nps_epi_redlat.csv` (controlled access)
 
