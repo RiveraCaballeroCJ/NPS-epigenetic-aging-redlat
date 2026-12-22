@@ -1,0 +1,51 @@
+# Data
+
+This folder contains the **summary-level result tables** that reproduce the tables and
+figures of the manuscript. These files are **freely available**.
+
+The **individual-level de-identified dataset** used as input to the analyses
+(`nps_epi_redlat.csv`) is **not** included here. It is available to researchers under
+**controlled access**; requests should be directed to Hernando Santamaría-García
+(hernando.santamaria@javeriana.edu.co). `nps_epi_redlat.csv` is a **de-identified subset of
+the ReDLat consortium database, derived for this study**: it contains only the participants
+and variables required to reproduce the analyses, with all direct identifiers removed and
+no change to the underlying values.
+
+## Result tables (freely available)
+
+- `EAA_concordance_primary_vs_sensitivity.xlsx` — concordance (Pearson r) between the
+  primary EAA (full-sample reference) and the CN-reference sensitivity EAA, per clock.
+- *(additional result tables are added here as the analysis scripts are run)*
+
+## Data dictionary — `nps_epi_redlat.csv` (controlled access)
+
+One row per participant (n = 856: Alzheimer's disease [AD], frontotemporal lobar
+degeneration [coded `FTD`] and cognitively normal controls [CN], across five Latin
+American countries).
+
+| Column | Description |
+|---|---|
+| `participant_id` | Anonymous sequential identifier |
+| `site` | De-identified recruiting site (Site 1…N) |
+| `country` | Country of residence |
+| `clinical_diagnosis` | `AD`, `FTD` (FTLD clinical group) or `CN` |
+| `demo_age` | Chronological age (years) |
+| `demo_sex` | Sex (1 = female, 2 = male) |
+| `demo_smoke` | Smoking status |
+| `cog_ed` | Education (years) |
+| `meds_nps` | Number of NPS-related (psychotropic) medications |
+| `cdr_boxscore` | Clinical Dementia Rating – Sum of Boxes |
+| `npi_total` | NPI-Q total score (0–36) |
+| `npi_del` … `npi_app` | NPI-Q item presence (12 items) |
+| `npi_delsev` … `npi_appsev` | NPI-Q item severity (12 items) |
+| `mmse_total` | Mini-Mental State Examination total |
+| `t_adlq_tot` | Technology–Activities of Daily Living Questionnaire total |
+| `CD4Tnv` … `Mono` | Blood-cell proportions (12 estimated cell types) |
+| `Horvath` … `SystemsAge` | Raw estimates for the 24 age-based DNA-methylation clocks |
+| `IntrinsicCapacity`, `DunedinPACE` | Native-scale epigenetic measures |
+| `diagnosisftldbvftd` | bvFTD classification flag |
+| `diagnosisftldpptype`, `diagnosispsp___1`, `diagnosiscbd___1`, `diagnosisftldmnd___1`, `diagnosisftldnos___1` | FTLD subtype flags |
+| `diagnosiscaddomain___1` … `___6` | AD predominant-domain flags |
+
+Running `Code/01_compute_EAA.py` adds the `*_EAA` columns (epigenetic age acceleration)
+used by the downstream analysis scripts.
