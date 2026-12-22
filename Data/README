@@ -21,6 +21,8 @@ by diagnostic group (FTLD, AD, CN), with omnibus and pairwise (BH) tests and eff
 on higher NPS burden (Table 2, Supplementary Tables S1 and S2): standardized β, 95% CI, Cohen's d, partial R², 
 classical and wild-bootstrap P with BH-FDR, quadratic-age sensitivity, and regression diagnostics (Breusch–Pagan, linearity, 
 Cook's distance, GVIF).
+- `EAA_NPS_by_Dx_interaction_CDRsb.xlsx` — NPS-by-diagnosis interaction on EAA (Table 3): within-group NPS slopes and 
+pairwise interaction contrasts (FTLD vs AD, FTLD vs CN, AD vs CN) with BH-FDR, plus diagnostics (Breusch–Pagan, GVIF, linearity).
 
 ## Data dictionary — `nps_epi_redlat.csv` (controlled access)
 
