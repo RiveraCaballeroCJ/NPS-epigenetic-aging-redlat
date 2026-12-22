@@ -1,50 +1,95 @@
-# NPS-epigenetic-aging-ReDLat
-Code for: Associations between Neuropsychiatric symptoms and epigenetic age acceleration in ReDLat
+# NPS–epigenetic-aging-ReDLat
 
-# Neuropsychiatric symptoms and epigenetic age acceleration (ReDLat)
+Code and processed data for the manuscript:
 
-Code for the manuscript *"Neuropsychiatric Symptoms Linked to Accelerated Brain and Epigenetic Aging Across Healthy Aging and Dementia in Latin America"* (<autores>, <año>).
-We test whether clinically significant neuropsychiatric symptoms (NPS, NPI-Q ≥ 3)
-are associated with epigenetic age acceleration (EAA) across 26 DNA-methylation
-clocks in a multi-country Latin American cohort (ReDLat), in the full sample and
-by diagnosis (Alzheimer's disease, behavioural frontotemporal dementia, and
-cognitively normal controls).
+**"A frontotemporal lobar degeneration-specific multisystem epigenetic aging signature of neuropsychiatric symptoms in a Latin American cohort"**
+Rivera-Caballero et al., *<journal>*, <year>.
+
+We test whether a higher burden of neuropsychiatric symptoms (NPS; NPI-Q total ≥ 3 versus 0–2)
+is associated with epigenetic age acceleration (EAA) across a 26-clock DNA-methylation panel in a
+multi-country Latin American cohort (ReDLat). Associations are estimated in diagnosis-stratified
+models — frontotemporal lobar degeneration (FTLD), Alzheimer's disease (AD) and cognitively
+unimpaired controls (CN) — and in a pooled dementia sample (AD + FTLD), with diagnostic
+specificity tested through an NPS-by-diagnosis interaction.
 
 ## Repository structure
-- `code/` — analysis scripts (Python).
+
+- `Data/` — processed data needed to reproduce the analyses.
+- `Code/` — analysis scripts (Python).
 - `figures/` — code to reproduce the figures (`.py` for Python, `.R` for R).
 - `requirements.txt` — Python dependencies.
 - `install_packages.R` — R dependencies (Figure 2).
+- `LICENSE` — MIT.
+
+## The 26-clock panel
+
+The panel comprises 26 DNA-methylation measures, grouped for presentation into three families
+(first/second-generation, next-generation, and organ- and system-specific clocks). For the 24
+age-based clocks, EAA is the residual of DNA-methylation age on chronological age; IntrinsicCapacity
+and DunedinPACE are reported on their native scales. Intrinsic EAA (IEAA) is computed by additionally
+adjusting each measure for blood-cell composition.
+
+## Analyses (`Code/`)
+
+- **Primary regression** — diagnosis-stratified ordinary least squares (FTLD, AD, CN) and a pooled
+  dementia model (AD + FTLD). Outcome: z-scored EAA. Covariates: age, sex, smoking, years of
+  education, NPS-related medication count and dementia severity (CDR Sum of Boxes). Predictor: binary
+  NPS burden (NPI-Q ≥ 3 versus 0–2). Reported as standardized β, Cohen's d and partial R², with
+  Benjamini–Hochberg FDR correction across the 26 clocks.
+- **Assumption checks** (per model) — Breusch–Pagan homoscedasticity; for heteroscedastic clocks,
+  inference uses a restricted wild bootstrap (Rademacher weights, HC3 t-statistics, 10,000 resamples);
+  linearity of continuous covariates via quadratic terms; generalized variance inflation factors.
+- **NPS-by-diagnosis interaction** — diagnostic specificity, with CN as the reference group.
+- **Sensitivity analyses** — global cognition (MMSE), functional ability (T-ADLQ), blood-cell
+  composition (IEAA), sex-stratified models, adjustment for recruiting site and country (fixed
+  effects), leave-one-country-out, Colombia-exclusion versus random equal-sized subsampling,
+  characterization of the lower-NPS reference group, influential observations (Cook's distance and
+  leave-one-out), functional form of the NPI-Q–EAA relationship (binary versus continuous and
+  severity bands), and the behavioural-variant FTD subsample.
+
+## Figures
+
+- Most figures (Figure 1, Figure 3 and the Extended Data figures) are generated in Python with
+  Matplotlib and assembled in Inkscape.
+- The Figure 2 chord diagram is produced in R with `circlize`, and assembled in Inkscape.
 
 ## Software and dependencies
-**Python** (analyses and Figure 3):
-```bash
+
+Python (≥ 3.11):
+
+```
 pip install -r requirements.txt
 ```
-pandas, numpy, statsmodels, scipy, factor_analyzer, matplotlib, openpyxl.
 
-**R / RStudio** (Figure 2 — chord diagrams and forest plots):
-```r
-install.packages(c("readxl","circlize","dplyr","ggplot2","stringr","svglite"))
+`pandas`, `numpy`, `statsmodels`, `scipy`, `matplotlib`, `openpyxl`.
+
+R / RStudio (Figure 2):
+
 ```
-`grid` ships with base R.
+Rscript install_packages.R
+```
 
-## Analyses
-- Primary regression: EAA ~ NPS, OLS with country fixed effects (Colombia reference), full sample and diagnosis-stratified (AD / FTD / CN). FDR within each clock family.
-- Exploratory causal mediation (ACME): NPS → EAA → clinical outcomes (MMSE, CDR, T-ADLQ).
-- Sensitivity analyses: composite aging factors (EFA), symptom domains (data-driven EFA and theory-based), sex-stratified, leave-one-country-out, country-level random-effects meta-analysis, repeated split-sample, bootstrap, and continuous NPS.
+`readxl`, `circlize`, `dplyr`, `ggplot2`, `stringr`, `svglite` (`grid` ships with base R).
 
 ## How to run
-Each script sets the input data path at the top and writes result tables or figures.
-Install the dependencies above, set the path, and run the script.
+
+Each script reads the dataset from `Data/` (the input path is set at the top of the script) and writes
+result tables (Excel) or figures. Install the dependencies above, set the path if needed, and run the
+script.
 
 ## Data availability
-Individual-level ReDLat data are **not** included in this repository. They are
-available under controlled access from the ReDLat consortium upon reasonable
-request and with the appropriate ethical approvals.
+
+The processed data generated in this study, including the precomputed estimates for the 26
+DNA-methylation clocks and the de-identified clinical and neuropsychiatric (NPI-Q) variables needed to
+reproduce the analyses, tables and figures, are available in the `Data` folder of this repository. Raw
+DNA-methylation data (Illumina EPIC IDAT files) and identifiable individual-level data are not shared,
+owing to participant-privacy protections and ReDLat consortium data-governance policies. For questions
+related to data requests, contact Hernando Santamaría-García (hernando.santamaria@javeriana.edu.co).
 
 ## Citation
-<cita completa del paper cuando esté publicado>
+
+> <full citation when published>
 
 ## License
-MIT
+
+MIT (see `LICENSE`).
