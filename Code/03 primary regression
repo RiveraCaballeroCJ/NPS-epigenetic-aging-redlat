@@ -1,0 +1,277 @@
+# ============================================================================
+# PRIMARY stratified regression (CDR-SB spec, country removed).
+#   EAA ~ higher NPS burden (NPI-Q >= 3) + age, sex (male=1), smoking,
+#   education, NPS-medication count, CDR Sum of Boxes. Strata FTD/AD/CN
+#   (covariates only) + complementary pooled dementia (AD+FTD, + diagnosis,
+#   AD reference). 
+#   Classical OLS is PRIMARY. Robust inference for heteroscedastic clocks uses a
+#   restricted WILD BOOTSTRAP (Rademacher weights, HC3 t-statistics, 10,000
+#   resamples) instead of HC3 asymptotic SEs, because the diagnosis strata are
+#   small (FTD n~108) where the wild bootstrap is better calibrated. Quadratic-age
+#   sensitivity kept. Sheets per model:
+#     res_  : classical OLS (beta std, 95% CI std, Cohen's d, partial R2, P, P-FDR 26)
+#     WB_   : wild-bootstrap robust test (beta std, d, partial R2, P_wildboot, P-FDR 26)
+#     AGE2_ : quadratic-age sensitivity
+#     diag_ : Breusch-Pagan, linearity (age/educ/CDR), Cook, QQ flag
+#     VIF_  : generalized VIF
+#   Excel: Times New Roman 10, clock families as subtitle rows, 3-decimal dot text.
+# Output: EAA_stratified_CDRsb_noCountry.xlsx (+ QQ_<model>_failing.png)
+# ============================================================================
+import os
+import pandas as pd, numpy as np
+import statsmodels.formula.api as smf
+import statsmodels.api as sm
+from statsmodels.stats.multitest import multipletests
+from statsmodels.stats.diagnostic import het_breuschpagan
+from scipy import stats
+from patsy import dmatrix
+import openpyxl
+from openpyxl.styles import Font, Alignment
+import matplotlib; matplotlib.use('Agg')
+import matplotlib.pyplot as plt
+import warnings; warnings.filterwarnings('ignore')
+
+DATA_PATH='nps_epi_redlat.csv'  # run 01_compute_EAA.py first (creates the *_EAA columns)
+OUT_XLSX ='results/EAA_primary_stratified.xlsx'
+B_BOOT=10000; SEED=2024                     # wild bootstrap resamples
+
+clock_families={
+ 'First/Second Generation':[('Horvath_EAA','Horvath'),('Hannum_EAA','Hannum'),('cAge_EAA','cAge'),
+   ('PhenoAge_EAA','PhenoAge'),('PCGrimAge_EAA','PCGrimAge')],
+ 'Next Generation':[('IntrinClock_EAA','IntrinClock'),('Retroclock_EAA','Retroclock'),
+   ('Retroclockv2_EAA','Retroclock v2'),('OMICmAge_EAA','OMICmAge'),('DNAmFitAge_EAA','DNAmFitAge'),
+   ('AdaptAge_EAA','AdaptAge'),('DamAge_EAA','DamAge'),('IntrinsicCapacity','IntrinsicCapacity'),
+   ('DunedinPACE','DunedinPACE')],
+ 'Organs/Systems':[('Blood_EAA','Blood'),('Brain_EAA','Brain'),('Heart_EAA','Heart'),('Lung_EAA','Lung'),
+   ('Liver_EAA','Liver'),('Kidney_EAA','Kidney'),('Immune_EAA','Immune'),('Inflammation_EAA','Inflammation'),
+   ('Hormone_EAA','Hormone'),('Metabolic_EAA','Metabolic'),('MusculoSkeletal_EAA','MusculoSkeletal'),
+   ('SystemsAge_EAA','SystemsAge')]}
+FAM_ORDER=list(clock_families.items())
+CLOCKS=[(c,l,f) for f,lst in clock_families.items() for c,l in lst]
+PRED='nps_binary'; LINVARS=['demo_age','cog_ed','cdr_boxscore']
+
+df=pd.read_csv(DATA_PATH)
+df=df[df['clinical_diagnosis'].isin(['AD','FTD','CN'])].copy()
+df['sex_male']=(df['demo_sex']==2).astype(float)
+df['dx_binary']=df['clinical_diagnosis'].isin(['AD','FTD']).astype(int)
+df['nps_binary']=df['npi_total'].apply(lambda x:(1 if x>=3 else 0) if pd.notna(x) else np.nan)
+DX='C(clinical_diagnosis, Treatment(reference="AD"))'
+
+def pstar(p):
+    if pd.isna(p): return 'NA'
+    s='***' if p<.001 else '**' if p<.01 else '*' if p<.05 else ''; return f"{p:.3f}{s}"
+def fmt3(x): return f"{x:.3f}" if pd.notna(x) else 'NA'
+def pooled_sd(a,b):
+    n1,n2=len(a),len(b)
+    if n1<2 or n2<2: return np.nan
+    return np.sqrt(((n1-1)*a.var(ddof=1)+(n2-1)*b.var(ddof=1))/(n1+n2-2))
+
+def numeric_terms(sub, terms):
+    out=[]
+    for t in terms:
+        if t.startswith('C(clinical_diagnosis'):
+            if sub['clinical_diagnosis'].nunique()>1: out.append(t)
+        elif t in sub.columns and pd.to_numeric(sub[t],errors='coerce').nunique(dropna=True)>1:
+            out.append(t)
+    return out
+def need_cols(terms):
+    cols=[]
+    for t in terms:
+        if t.startswith('C(clinical_diagnosis'): cols.append('clinical_diagnosis')
+        else: cols.append(t)
+    return cols
+def prep(data, terms, col):
+    sub=data[[col,PRED]+need_cols(terms)].copy()
+    for c in [col,PRED]+[x for x in need_cols(terms) if x!='clinical_diagnosis']:
+        sub[c]=pd.to_numeric(sub[c],errors='coerce')
+    return sub.dropna()
+
+def fit_spec(data, terms, mode):
+    rows=[]
+    for col,label,fam in CLOCKS:
+        if col not in data.columns: continue
+        sub=prep(data,terms,col)
+        if len(sub)<20 or sub[PRED].nunique()<2: continue
+        tt=numeric_terms(sub,terms)
+        extra=" + I((demo_age-%f)**2)"%sub['demo_age'].mean() if (mode=='agesq' and 'demo_age' in tt) else ''
+        rhs=" + ".join([PRED]+tt)+extra
+        m =smf.ols(f'Q("{col}") ~ {rhs}',data=sub).fit()
+        red=(" + ".join(tt)+extra) if (tt or extra) else "1"
+        mr=smf.ols(f'Q("{col}") ~ {red}',data=sub).fit()
+        b=m.params[PRED]; p=m.pvalues[PRED]; ci=m.conf_int().loc[PRED]
+        sdy=sub[col].std(ddof=1); sdx=sub[PRED].std(ddof=1); sc=(sdx/sdy) if sdy>0 else np.nan
+        sp=pooled_sd(sub.loc[sub[PRED]==1,col],sub.loc[sub[PRED]==0,col]); d=b/sp if (sp and sp>0) else np.nan
+        rows.append({'Family':fam,'Clock':label,'N':len(sub),'beta':b*sc,'blo':float(ci[0])*sc,
+            'bhi':float(ci[1])*sc,'d':d,'pr2':m.rsquared-mr.rsquared,'p':p})
+    r=pd.DataFrame(rows)
+    if r.empty: return r
+    r['p_FDR_all']=multipletests(r['p'].values,method='fdr_bh')[1]
+    return r
+
+# -------------------- restricted wild bootstrap (Rademacher, HC3 t) --------------------
+def wild_bootstrap_p(m, pred, B, rng):
+    X=np.asarray(m.model.exog); y=np.asarray(m.model.endog)
+    j=list(m.params.index).index(pred); n,k=X.shape
+    XtXinv=np.linalg.inv(X.T@X); A=XtXinv@X.T; a=A[j]
+    h=np.clip(np.einsum('ij,jk,ik->i',X,XtXinv,X),None,1-1e-8); g=a**2/(1-h)**2
+    t_obs=abs(m.get_robustcov_results(cov_type='HC3').tvalues[j])
+    Xr=np.delete(X,j,axis=1); gr=np.linalg.lstsq(Xr,y,rcond=None)[0]; u=y-Xr@gr   # resid under H0
+    W=rng.choice([-1.0,1.0],size=(n,B)); V=u[:,None]*W
+    E=V - X@(A@V)                 # (I-H)V  = residuals of y* in the full model
+    beta=a@V; se2=g@(E**2)        # HC3 SE^2 of the coefficient, per resample
+    tstar=np.abs(beta)/np.sqrt(se2)
+    return float(np.mean(tstar>=t_obs))
+
+def wb_spec(data, terms, B, rng):
+    rows=[]
+    for col,label,fam in CLOCKS:
+        if col not in data.columns: continue
+        sub=prep(data,terms,col)
+        if len(sub)<20 or sub[PRED].nunique()<2: continue
+        tt=numeric_terms(sub,terms); rhs=" + ".join([PRED]+tt)
+        m =smf.ols(f'Q("{col}") ~ {rhs}',data=sub).fit()
+        mr=smf.ols(f'Q("{col}") ~ '+(" + ".join(tt) if tt else "1"),data=sub).fit()
+        b=m.params[PRED]
+        sdy=sub[col].std(ddof=1); sdx=sub[PRED].std(ddof=1); sc=(sdx/sdy) if sdy>0 else np.nan
+        sp=pooled_sd(sub.loc[sub[PRED]==1,col],sub.loc[sub[PRED]==0,col]); d=b/sp if (sp and sp>0) else np.nan
+        pb=wild_bootstrap_p(m,PRED,B,rng)
+        rows.append({'Family':fam,'Clock':label,'N':len(sub),'beta':b*sc,'d':d,
+                     'pr2':m.rsquared-mr.rsquared,'p':pb})
+    r=pd.DataFrame(rows)
+    if r.empty: return r
+    r['p_FDR_all']=multipletests(r['p'].values,method='fdr_bh')[1]
+    return r
+
+def diagnostics(data, terms, tag):
+    rows=[]; fail=[]
+    for col,label,fam in CLOCKS:
+        if col not in data.columns: continue
+        sub=prep(data,terms,col)
+        if len(sub)<20 or sub[PRED].nunique()<2: continue
+        tt=numeric_terms(sub,terms); rhs=" + ".join([PRED]+tt)
+        m=smf.ols(f'Q("{col}") ~ {rhs}',data=sub).fit()
+        bp=het_breuschpagan(m.resid,m.model.exog)[1]
+        infl=m.get_influence(); cook=infl.cooks_distance[0]
+        maxc=float(np.nanmax(cook)); nhi=int(np.sum(cook>4.0/len(sub)))
+        sh=stats.shapiro(m.resid)[1] if 3<len(m.resid)<=5000 else np.nan; qf=(pd.notna(sh) and sh<0.05)
+        if qf: fail.append((col,label))
+        lin={}
+        for v in LINVARS:
+            if v in tt:
+                am=sub[v].mean(); mq=smf.ols(f'Q("{col}") ~ {rhs} + I(({v}-%f)**2)'%am,data=sub).fit()
+                tnm=[x for x in mq.params.index if x.startswith('I(') and v in x]; lin[v]=mq.pvalues[tnm[0]] if tnm else np.nan
+            else: lin[v]=np.nan
+        rows.append({'Family':fam,'Clock':label,'N':len(sub),'BP':bp,'BP_flag':'hetero' if bp<0.05 else 'ok',
+            'lin_age':lin.get('demo_age',np.nan),'lin_educ':lin.get('cog_ed',np.nan),
+            'lin_cdr':lin.get('cdr_boxscore',np.nan),'maxCook':maxc,'nHighCook':nhi,'QQ':qf})
+    dg=pd.DataFrame(rows)
+    tt=numeric_terms(data,terms); rhs=" + ".join([PRED]+tt)
+    sv=prep(data,terms,[c for c,_,_ in CLOCKS if c in data.columns][0])
+    X=dmatrix(rhs, sv, return_type='dataframe'); vcols=[c for c in X.columns if c!='Intercept']
+    groups={}
+    for c in vcols:
+        gname='diagnosis' if c.startswith('C(clinical_diagnosis') else c
+        groups.setdefault(gname, []).append(c)
+    R=np.corrcoef(X[vcols].values, rowvar=False); idx={c:i for i,c in enumerate(vcols)}
+    detR=np.linalg.det(R); vrows=[]
+    for name in groups:
+        gi=[idx[c] for c in groups[name]]; oi=[i for i in range(len(vcols)) if i not in gi]
+        detgg=np.linalg.det(R[np.ix_(gi,gi)]); detoo=np.linalg.det(R[np.ix_(oi,oi)]) if oi else 1.0
+        g=detgg*detoo/detR if detR!=0 else np.nan; dfg=len(gi)
+        vrows.append({'Predictor':name,'GVIF':g,'df':dfg,
+                      'GVIF^(1/2df)':(g**(1/(2*dfg)) if (pd.notna(g) and g>0) else np.nan)})
+    vif=pd.DataFrame(vrows)
+    if fail:
+        n=len(fail); ncol=5; nrow=int(np.ceil(n/ncol))
+        fig,axes=plt.subplots(nrow,ncol,figsize=(3*ncol,2.7*nrow)); axes=np.atleast_1d(axes).ravel()
+        for ax,(col,label) in zip(axes,fail):
+            sub=prep(data,terms,col); tt2=numeric_terms(sub,terms)
+            mm=smf.ols(f'Q("{col}") ~ '+" + ".join([PRED]+tt2),data=sub).fit()
+            sm.qqplot(mm.resid,line='45',fit=True,ax=ax,markersize=3); ax.set_title(f"{label} ({tag})",fontsize=8)
+        for ax in axes[len(fail):]: ax.axis('off')
+        fig.tight_layout(); fn=os.path.join('results', f"QQ_{tag.replace(' ','_')}_failing.png"); os.makedirs('results', exist_ok=True); fig.savefig(fn,dpi=160,bbox_inches='tight'); plt.close(fig)
+    return dg, vif
+
+TNR=lambda b=False,i=False: Font(name='Times New Roman',size=10,bold=b,italic=i)
+CEN=Alignment(horizontal='center',vertical='center'); LEF=Alignment(horizontal='left',vertical='center')
+def style_sheet(ws, ncols, data_firstrow):
+    for j in range(1,ncols+1):
+        c=ws.cell(1,j); c.font=TNR(b=True); c.alignment=(LEF if j==1 else CEN)
+    for rw in range(data_firstrow,ws.max_row+1):
+        first=ws.cell(rw,1).value; is_sub=(first in clock_families) and (ws.cell(rw,2).value in (None,''))
+        for j in range(1,ncols+1):
+            c=ws.cell(rw,j); c.font=TNR(b=is_sub); c.alignment=LEF if (j==1) else CEN
+
+def write_clock_sheet(wb, name, resdf, kind):
+    ws=wb.create_sheet(name[:31])
+    if kind=='res':
+        headers=['Epigenetic Age Acceleration','N','β (std)','95% CI (std)',"Cohen's d",'Partial R²','P','P-FDR 26']
+        widths={'A':28,'B':6,'C':10,'D':17,'E':10,'F':11,'G':11,'H':11}
+    elif kind=='wb':
+        headers=['Epigenetic Age Acceleration','N','β (std)',"Cohen's d",'Partial R²','P (wild bootstrap)','P-FDR 26']
+        widths={'A':28,'B':6,'C':10,'D':10,'E':11,'F':18,'G':11}
+    else:
+        headers=['Epigenetic Age Acceleration','N','Breusch-Pagan P','Homoscedasticity',
+                 'Linearity age P','Linearity educ P','Linearity CDR P','Max Cook','N high Cook','QQ flagged']
+        widths={'A':28,'B':6,'C':15,'D':16,'E':15,'F':16,'G':15,'H':10,'I':11,'J':11}
+    for j,h in enumerate(headers,1): ws.cell(1,j,h)
+    by={row['Clock']:row for _,row in resdf.iterrows()} if not resdf.empty else {}
+    rr=2
+    for famname,clocks in FAM_ORDER:
+        ws.cell(rr,1,famname); rr+=1
+        for col,label in clocks:
+            if label not in by: continue
+            x=by[label]
+            if kind=='res':
+                cells=[label,int(x['N']),fmt3(x['beta']),f"[{fmt3(x['blo'])}, {fmt3(x['bhi'])}]",
+                       fmt3(x['d']),fmt3(x['pr2']),pstar(x['p']),pstar(x['p_FDR_all'])]
+            elif kind=='wb':
+                cells=[label,int(x['N']),fmt3(x['beta']),fmt3(x['d']),fmt3(x['pr2']),
+                       pstar(x['p']),pstar(x['p_FDR_all'])]
+            else:
+                cells=[label,int(x['N']),fmt3(x['BP']),x['BP_flag'],fmt3(x['lin_age']),fmt3(x['lin_educ']),
+                       fmt3(x['lin_cdr']),fmt3(x['maxCook']),int(x['nHighCook']),('yes' if x['QQ'] else 'no')]
+            for j,v in enumerate(cells,1): ws.cell(rr,j,v)
+            rr+=1
+    for col,w in widths.items(): ws.column_dimensions[col].width=w
+    style_sheet(ws,len(headers),2); return ws
+
+def write_vif_sheet(wb, name, vif):
+    ws=wb.create_sheet(name[:31]); headers=['Predictor','GVIF','df','GVIF^(1/2df)']
+    for j,h in enumerate(headers,1): ws.cell(1,j,h)
+    for i,(_,row) in enumerate(vif.iterrows(),2):
+        ws.cell(i,1,row['Predictor']); ws.cell(i,2,fmt3(row['GVIF']))
+        ws.cell(i,3,int(row['df'])); ws.cell(i,4,fmt3(row['GVIF^(1/2df)']))
+    for col,w in {'A':22,'B':10,'C':6,'D':14}.items(): ws.column_dimensions[col].width=w
+    for j in range(1,5):
+        c=ws.cell(1,j); c.font=TNR(b=True); c.alignment=(LEF if j==1 else CEN)
+    for rw in range(2,ws.max_row+1):
+        for j in range(1,5):
+            c=ws.cell(rw,j); c.font=TNR(); c.alignment=(LEF if j==1 else CEN)
+
+# ---------------------------- run ----------------------------
+BASE=['demo_age','sex_male','demo_smoke','cog_ed','meds_nps','cdr_boxscore']
+TERMS_DEM=BASE+[DX]; TERMS_STRAT=BASE
+MODELS=[('Dementia (AD+FTD)',df[df['clinical_diagnosis'].isin(['AD','FTD'])],TERMS_DEM),
+        ('FTD',df[df['clinical_diagnosis']=='FTD'],TERMS_STRAT),
+        ('AD',df[df['clinical_diagnosis']=='AD'],TERMS_STRAT),
+        ('CN',df[df['clinical_diagnosis']=='CN'],TERMS_STRAT)]
+rng=np.random.default_rng(SEED)
+wb=openpyxl.Workbook(); wb.remove(wb.active)
+for tag,data,terms in MODELS:
+    prim=fit_spec(data,terms,'classical'); wbres=wb_spec(data,terms,B_BOOT,rng); ag2=fit_spec(data,terms,'agesq')
+    dg,vif=diagnostics(data,terms,tag)
+    s={'Dementia (AD+FTD)':'Dementia','FTD':'FTLD','AD':'AD','CN':'CN'}[tag]
+    write_clock_sheet(wb,f'res_{s}',prim,'res')
+    write_clock_sheet(wb,f'WB_{s}',wbres,'wb')        # wild bootstrap replaces HC3
+    write_clock_sheet(wb,f'AGE2_{s}',ag2,'res')
+    write_clock_sheet(wb,f'diag_{s}',dg,'diag')
+    write_vif_sheet(wb,f'VIF_{s}',vif)
+    het=list(dg.loc[dg['BP_flag']=='hetero','Clock'])
+    print(f"[{tag}] hetero={het}")
+    if het and not wbres.empty:
+        for _,x in wbres[wbres['Clock'].isin(het)].iterrows():
+            print(f"    wildboot {x['Clock']:<16} beta={x['beta']:+.3f} P={x['p']:.4f} P-FDR={x['p_FDR_all']:.4f}")
+os.makedirs('results', exist_ok=True)
+wb.save(OUT_XLSX)
+print(f"\nSaved: {OUT_XLSX}  (sheets: {wb.sheetnames})")
