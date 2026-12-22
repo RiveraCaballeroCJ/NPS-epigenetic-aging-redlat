@@ -15,7 +15,8 @@ no change to the underlying values.
 
 - `EAA_concordance_primary_vs_sensitivity.xlsx` — concordance (Pearson r) between the
   primary EAA (full-sample reference) and the CN-reference sensitivity EAA, per clock.
-- *(additional result tables are added here as the analysis scripts are run)*
+- `Table1_characterization.xlsx` — Table 1: demographic, clinical and neuropsychiatric characteristics 
+by diagnostic group (FTLD, AD, CN), with omnibus and pairwise (BH) tests and effect sizes.
 
 ## Data dictionary — `nps_epi_redlat.csv` (controlled access)
 
